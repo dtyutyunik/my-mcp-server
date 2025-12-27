@@ -1,0 +1,31 @@
+# Sensitive OAuth credentials - NEVER commit these
+token.json
+credentials.json
+
+# Test files (contain references to sensitive data)
+test-*.js
+
+# Build outputs (optional - you might want to commit these)
+*.js
+*.js.map
+*.d.ts
+*.d.ts.map
+!node_modules/
+
+# Node modules
+node_modules/
+
+# OS files
+.DS_Store
+*.log
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment files
+.env
+.env.local
+
