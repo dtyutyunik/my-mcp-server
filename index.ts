@@ -119,8 +119,250 @@ function getGmailColor(colorNameOrHex: string): { backgroundColor: string; textC
     return gmailColors[colorLower] || null;
 }
 
+// Helper function to convert color names to hex codes for Google Sheets
+function getSheetColor(colorNameOrHex: string): string {
+    const colorLower = colorNameOrHex.toLowerCase().trim();
+    
+    // Common color name to hex mapping
+    const colorMap: Record<string, string> = {
+        // Basic colors
+        'yellow': '#ffeb3b',
+        'orange': '#ff9800',
+        'red': '#f44336',
+        'pink': '#e91e63',
+        'purple': '#9c27b0',
+        'blue': '#2196f3',
+        'cyan': '#00bcd4',
+        'teal': '#009688',
+        'green': '#4caf50',
+        'lightgreen': '#8bc34a',
+        'lime': '#cddc39',
+        'amber': '#ffc107',
+        'brown': '#795548',
+        'grey': '#9e9e9e',
+        'gray': '#9e9e9e',
+        'bluegrey': '#607d8b',
+        'bluegray': '#607d8b',
+        'indigo': '#3f51b5',
+        'deeporange': '#ff5722',
+        'lightblue': '#03a9f4',
+        'darkblue': '#1976d2',
+        'darkgreen': '#388e3c',
+        'darkred': '#c62828',
+        'white': '#ffffff',
+        'black': '#000000',
+    };
+    
+    // If it's a named color, return the hex
+    if (colorMap[colorLower]) {
+        return colorMap[colorLower];
+    }
+    
+    // If it's already a hex code (with or without #), return it normalized
+    if (colorLower.startsWith('#')) {
+        return colorLower;
+    }
+    
+    // If it's a hex code without #, add it
+    if (/^[0-9a-f]{6}$/i.test(colorLower)) {
+        return `#${colorLower}`;
+    }
+    
+    // If we can't parse it, throw an error
+    throw new Error(`Unknown color: "${colorNameOrHex}". Use a color name (yellow, orange, red, etc.) or a hex code (e.g., #ffeb3b)`);
+}
 
+// Helper function to convert column letter(s) to zero-based index (A=0, B=1, AA=26, etc.)
+function columnLetterToIndex(column: string): number {
+    let result = 0;
+    for (let i = 0; i < column.length; i++) {
+        result = result * 26 + (column.charCodeAt(i) - 64); // A=1, B=2, etc.
+    }
+    return result - 1; // Convert to zero-based
+}
 
+// Helper function to convert zero-based index to column letter(s) (0=A, 1=B, 26=AA, etc.)
+function indexToColumnLetter(index: number): string {
+    let result = '';
+    index++; // Convert to 1-based
+    while (index > 0) {
+        index--;
+        result = String.fromCharCode(65 + (index % 26)) + result;
+        index = Math.floor(index / 26);
+    }
+    return result;
+}
+
+// Helper function to parse A1 notation (e.g., "A1", "B5:C10")
+function parseA1Notation(a1Range: string): { startRow: number; endRow: number; startCol: number; endCol: number } | null {
+    // Match patterns like "A1", "A1:C10", "A", "1:5", etc.
+    const rangeMatch = a1Range.match(/^([A-Z]+)(\d+)?(?::([A-Z]+)(\d+)?)?$/i);
+    if (!rangeMatch || !rangeMatch[1]) return null;
+    
+    const startCol = columnLetterToIndex(rangeMatch[1]);
+    const startRow = rangeMatch[2] ? parseInt(rangeMatch[2]) - 1 : 0; // Convert to zero-based
+    const endCol = rangeMatch[3] ? columnLetterToIndex(rangeMatch[3]) : startCol;
+    const endRow = rangeMatch[4] ? parseInt(rangeMatch[4]) - 1 : startRow; // Convert to zero-based
+    
+    return { startRow, endRow: endRow + 1, startCol, endCol: endCol + 1 }; // endRow/endCol are exclusive
+}
+
+// Helper function to get sheet dimensions (last row and column with data)
+async function getSheetDimensions(sheets: any, spreadsheetId: string, sheetName: string = 'Sheet1'): Promise<{ lastRow: number; lastCol: number }> {
+    try {
+        // Try to read a large range to find the last row/column
+        const response = await sheets.spreadsheets.values.get({
+            spreadsheetId,
+            range: `${sheetName}!A1:ZZ10000`, // Large range
+        });
+        
+        const rows = response.data.values || [];
+        let lastRow = rows.length;
+        let lastCol = 0;
+        
+        // Find the last column with data
+        for (const row of rows) {
+            if (row && row.length > lastCol) {
+                lastCol = row.length;
+            }
+        }
+        
+        // If no data, return defaults
+        if (lastRow === 0) {
+            return { lastRow: 1, lastCol: 1 };
+        }
+        
+        return { lastRow, lastCol };
+    } catch (error) {
+        // If we can't read, return safe defaults
+        return { lastRow: 1000, lastCol: 26 };
+    }
+}
+
+// Helper function to parse user-friendly range specifications
+async function parseRangeSpec(
+    sheets: any,
+    spreadsheetId: string,
+    rangeSpec: string
+): Promise<{ sheetId: number; startRow: number; endRow: number; startCol: number; endCol: number }> {
+    // Parse sheet name if provided (e.g., "Sheet1!A1" or "Sheet1!row 5")
+    let sheetName = 'Sheet1';
+    let range = rangeSpec;
+    
+    if (rangeSpec.includes('!')) {
+        const parts = rangeSpec.split('!');
+        if (parts[0] && parts[1]) {
+            sheetName = parts[0];
+            range = parts[1];
+        }
+    }
+    
+    // Get sheet ID by name
+    const spreadsheet = await sheets.spreadsheets.get({ spreadsheetId });
+    const sheet = spreadsheet.data.sheets?.find((s: any) => s.properties?.title === sheetName);
+    if (!sheet) {
+        throw new Error(`Sheet "${sheetName}" not found`);
+    }
+    const sheetId = sheet.properties.sheetId;
+    
+    // Get sheet dimensions for "last row/column" references
+    const dimensions = await getSheetDimensions(sheets, spreadsheetId, sheetName);
+    
+    // Parse different range formats
+    const rangeLower = range.toLowerCase().trim();
+    
+    // Pattern: "row 5" or "row5" -> entire row 5
+    const rowMatch = rangeLower.match(/^row\s*(\d+)$/);
+    if (rowMatch && rowMatch[1]) {
+        const rowNum = parseInt(rowMatch[1]) - 1; // Convert to zero-based
+        return {
+            sheetId,
+            startRow: rowNum,
+            endRow: rowNum + 1,
+            startCol: 0,
+            endCol: dimensions.lastCol,
+        };
+    }
+    
+    // Pattern: "row 5 to last row" or "row 5-last row" -> rows 5 to end
+    const rowToLastMatch = rangeLower.match(/^row\s*(\d+)\s*(?:to|[-])\s*last\s*row$/);
+    if (rowToLastMatch && rowToLastMatch[1]) {
+        const startRowNum = parseInt(rowToLastMatch[1]) - 1; // Convert to zero-based
+        return {
+            sheetId,
+            startRow: startRowNum,
+            endRow: dimensions.lastRow,
+            startCol: 0,
+            endCol: dimensions.lastCol,
+        };
+    }
+    
+    // Pattern: "row 5 to 10" -> rows 5 to 10
+    const rowToRowMatch = rangeLower.match(/^row\s*(\d+)\s*(?:to|[-])\s*(\d+)$/);
+    if (rowToRowMatch && rowToRowMatch[1] && rowToRowMatch[2]) {
+        const startRowNum = parseInt(rowToRowMatch[1]) - 1; // Convert to zero-based
+        const endRowNum = parseInt(rowToRowMatch[2]); // Keep 1-based for endRow (exclusive)
+        return {
+            sheetId,
+            startRow: startRowNum,
+            endRow: endRowNum,
+            startCol: 0,
+            endCol: dimensions.lastCol,
+        };
+    }
+    
+    // Pattern: "column A" or "columnA" -> entire column A
+    const colMatch = rangeLower.match(/^column\s*([A-Z]+)$/i);
+    if (colMatch && colMatch[1]) {
+        const colIndex = columnLetterToIndex(colMatch[1].toUpperCase());
+        return {
+            sheetId,
+            startRow: 0,
+            endRow: dimensions.lastRow,
+            startCol: colIndex,
+            endCol: colIndex + 1,
+        };
+    }
+    
+    // Pattern: "column A to last column" -> columns A to end
+    const colToLastMatch = rangeLower.match(/^column\s*([A-Z]+)\s*(?:to|[-])\s*last\s*column$/i);
+    if (colToLastMatch && colToLastMatch[1]) {
+        const startColIndex = columnLetterToIndex(colToLastMatch[1].toUpperCase());
+        return {
+            sheetId,
+            startRow: 0,
+            endRow: dimensions.lastRow,
+            startCol: startColIndex,
+            endCol: dimensions.lastCol,
+        };
+    }
+    
+    // Pattern: "column A to C" -> columns A to C
+    const colToColMatch = rangeLower.match(/^column\s*([A-Z]+)\s*(?:to|[-])\s*([A-Z]+)$/i);
+    if (colToColMatch && colToColMatch[1] && colToColMatch[2]) {
+        const startColIndex = columnLetterToIndex(colToColMatch[1].toUpperCase());
+        const endColIndex = columnLetterToIndex(colToColMatch[2].toUpperCase()) + 1; // +1 for exclusive
+        return {
+            sheetId,
+            startRow: 0,
+            endRow: dimensions.lastRow,
+            startCol: startColIndex,
+            endCol: endColIndex,
+        };
+    }
+    
+    // Try parsing as A1 notation (e.g., "A1:C10")
+    const a1Parsed = parseA1Notation(range);
+    if (a1Parsed) {
+        return {
+            sheetId,
+            ...a1Parsed,
+        };
+    }
+    
+    // Default: if we can't parse, throw an error
+    throw new Error(`Could not parse range: "${rangeSpec}". Use formats like "row 5", "row 5 to last row", "column A", "column A to last column", or "A1:C10"`);
+}
 
 // 1. Create the server instance
 const server = new Server(
@@ -368,6 +610,52 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     required: ["labelId"],
                 },
             },
+            {
+                name: "format_google_sheet",
+                description: "Applies formatting to cells in a Google Sheets spreadsheet. Range can be specified as: 'row 5' (entire row), 'row 5 to last row' (rows 5 to end), 'column A' (entire column), 'column A to last column' (columns A to end), or 'A1:C10' (specific range).",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        spreadsheetId: {
+                            type: "string",
+                            description: "The ID of the Google Sheets spreadsheet"
+                        },
+                        range: {
+                            type: "string",
+                            description: "The range to format. Examples: 'row 5', 'row 5 to last row', 'column A', 'column A to last column', 'A1:C10', 'Sheet1!A1:C10'"
+                        },
+                        backgroundColor: {
+                            type: "string",
+                            description: "Background color (e.g., 'yellow', 'orange', '#ffeb3b')"
+                        },
+                        textColor: {
+                            type: "string",
+                            description: "Text color (e.g., 'black', 'white', '#000000')"
+                        },
+                        bold: {
+                            type: "boolean",
+                            description: "Make text bold"
+                        },
+                        italic: {
+                            type: "boolean",
+                            description: "Make text italic"
+                        },
+                        fontSize: {
+                            type: "number",
+                            description: "Font size (e.g., 12, 14, 16)"
+                        },
+                        horizontalAlignment: {
+                            type: "string",
+                            description: "Horizontal alignment: 'LEFT', 'CENTER', 'RIGHT'"
+                        },
+                        verticalAlignment: {
+                            type: "string",
+                            description: "Vertical alignment: 'TOP', 'MIDDLE', 'BOTTOM'"
+                        },
+                    },
+                    required: ["spreadsheetId", "range"],
+                },
+            },
         ],
     };
 });
@@ -425,6 +713,126 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             };
         } catch (error) {
             throw new Error(`Failed to write to sheet: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        }
+    }
+
+    if (request.params.name === "format_google_sheet") {
+        const spreadsheetId = request.params.arguments?.spreadsheetId as string;
+        const range = request.params.arguments?.range as string;
+        const backgroundColor = request.params.arguments?.backgroundColor as string | undefined;
+        const textColor = request.params.arguments?.textColor as string | undefined;
+        const bold = request.params.arguments?.bold as boolean | undefined;
+        const italic = request.params.arguments?.italic as boolean | undefined;
+        const fontSize = request.params.arguments?.fontSize as number | undefined;
+        const horizontalAlignment = request.params.arguments?.horizontalAlignment as string | undefined;
+        const verticalAlignment = request.params.arguments?.verticalAlignment as string | undefined;
+        
+        if (!spreadsheetId || !range) {
+            throw new Error("Missing required parameters: spreadsheetId and range");
+        }
+        
+        try {
+            const sheets = await getSheetsClient();
+            
+            // Parse the range using our helper function
+            const rangeInfo = await parseRangeSpec(sheets, spreadsheetId, range);
+            
+            // Build the formatting request
+            const userEnteredFormat: any = {};
+            
+            // Background color - convert color name to hex if needed
+            if (backgroundColor) {
+                const bgColorHex = getSheetColor(backgroundColor);
+                userEnteredFormat.backgroundColor = {
+                    red: parseInt(bgColorHex.slice(1, 3), 16) / 255,
+                    green: parseInt(bgColorHex.slice(3, 5), 16) / 255,
+                    blue: parseInt(bgColorHex.slice(5, 7), 16) / 255,
+                };
+            }
+            
+            // Text color - convert color name to hex if needed
+            if (textColor) {
+                const txtColorHex = getSheetColor(textColor);
+                userEnteredFormat.textFormat = userEnteredFormat.textFormat || {};
+                userEnteredFormat.textFormat.foregroundColor = {
+                    red: parseInt(txtColorHex.slice(1, 3), 16) / 255,
+                    green: parseInt(txtColorHex.slice(3, 5), 16) / 255,
+                    blue: parseInt(txtColorHex.slice(5, 7), 16) / 255,
+                };
+            }
+            
+            // Bold
+            if (bold !== undefined) {
+                userEnteredFormat.textFormat = userEnteredFormat.textFormat || {};
+                userEnteredFormat.textFormat.bold = bold;
+            }
+            
+            // Italic
+            if (italic !== undefined) {
+                userEnteredFormat.textFormat = userEnteredFormat.textFormat || {};
+                userEnteredFormat.textFormat.italic = italic;
+            }
+            
+            // Font size
+            if (fontSize !== undefined) {
+                userEnteredFormat.textFormat = userEnteredFormat.textFormat || {};
+                userEnteredFormat.textFormat.fontSize = fontSize;
+            }
+            
+            // Horizontal alignment
+            if (horizontalAlignment) {
+                userEnteredFormat.horizontalAlignment = horizontalAlignment.toUpperCase();
+            }
+            
+            // Vertical alignment
+            if (verticalAlignment) {
+                userEnteredFormat.verticalAlignment = verticalAlignment.toUpperCase();
+            }
+            
+            // Only create request if there's formatting to apply
+            if (Object.keys(userEnteredFormat).length === 0) {
+                throw new Error("No formatting options provided");
+            }
+            
+            // Apply formatting using the parsed range
+            await sheets.spreadsheets.batchUpdate({
+                spreadsheetId,
+                requestBody: {
+                    requests: [{
+                        repeatCell: {
+                            range: {
+                                sheetId: rangeInfo.sheetId,
+                                startRowIndex: rangeInfo.startRow,
+                                endRowIndex: rangeInfo.endRow,
+                                startColumnIndex: rangeInfo.startCol,
+                                endColumnIndex: rangeInfo.endCol,
+                            },
+                            cell: {
+                                userEnteredFormat: userEnteredFormat,
+                            },
+                            fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
+                        },
+                    }],
+                },
+            });
+            
+            const formatSummary = [];
+            if (backgroundColor) formatSummary.push(`background: ${backgroundColor}`);
+            if (textColor) formatSummary.push(`text color: ${textColor}`);
+            if (bold) formatSummary.push('bold');
+            if (italic) formatSummary.push('italic');
+            if (fontSize) formatSummary.push(`font size: ${fontSize}`);
+            if (horizontalAlignment) formatSummary.push(`align: ${horizontalAlignment}`);
+            if (verticalAlignment) formatSummary.push(`vertical: ${verticalAlignment}`);
+            
+            return {
+                content: [{
+                    type: "text",
+                    text: `Successfully applied formatting to ${range}: ${formatSummary.join(', ')}`
+                }],
+            };
+        } catch (error) {
+            throw new Error(`Failed to format sheet: ${error instanceof Error ? error.message : 'Unknown error'}`);
         }
     }
 
