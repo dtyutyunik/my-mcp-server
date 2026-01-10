@@ -364,6 +364,304 @@ async function parseRangeSpec(
     throw new Error(`Could not parse range: "${rangeSpec}". Use formats like "row 5", "row 5 to last row", "column A", "column A to last column", or "A1:C10"`);
 }
 
+// ============================================================================
+// REUSABLE TOOL FUNCTIONS
+// These functions contain the core logic and can be called directly
+// ============================================================================
+
+type EmailData = {
+    id: string;
+    date: string;
+    from: string;
+    subject: string;
+    body: string;
+    snippet: string;
+    link: string;
+    threadId: string;
+};
+
+// Extract email body from Gmail message payload
+function extractEmailBody(part: any, preferText: boolean = true): string {
+    const mimeType = part.mimeType || '';
+    
+    if (part.body?.data && (mimeType === 'text/plain' || mimeType === 'text/html')) {
+        const decoded = Buffer.from(part.body.data, 'base64').toString('utf-8');
+        if (mimeType === 'text/plain' || (!preferText && mimeType === 'text/html')) {
+            return decoded;
+        }
+    }
+    
+    if (part.parts) {
+        let textBody = '';
+        let htmlBody = '';
+        
+        for (const p of part.parts) {
+            const extracted = extractEmailBody(p, preferText);
+            if (p.mimeType === 'text/plain') {
+                textBody = extracted;
+            } else if (p.mimeType === 'text/html') {
+                htmlBody = extracted;
+            }
+        }
+        
+        return textBody || htmlBody || part.parts.map((p: any) => extractEmailBody(p, preferText)).join('\n');
+    }
+    
+    return '';
+}
+
+// Read emails from Gmail (returns raw email data)
+async function readEmailsInternal(hours?: number, days?: number, maxResults: number = 100, query?: string): Promise<EmailData[]> {
+    const gmail = await getGmailClient();
+    
+    let dateStr: string = '';
+    if (hours !== undefined) {
+        const hoursAgo = new Date();
+        hoursAgo.setHours(hoursAgo.getHours() - hours);
+        const timestamp = Math.floor(hoursAgo.getTime() / 1000);
+        // For hours, use timestamp format
+        dateStr = `after:${timestamp}`;
+    } else if (days !== undefined) {
+        const date = new Date();
+        date.setDate(date.getDate() - days);
+        dateStr = `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+        dateStr = `after:${dateStr}`;
+    } else {
+        const date = new Date();
+        date.setDate(date.getDate() - 5);
+        dateStr = `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+        dateStr = `after:${dateStr}`;
+    }
+    
+    // Combine time filter with custom query if provided
+    const gmailQuery = query ? `${dateStr} ${query}` : dateStr;
+    
+    const listResponse = await gmail.users.messages.list({
+        userId: 'me',
+        q: gmailQuery,
+        maxResults: maxResults,
+    });
+    
+    const messages = listResponse.data.messages || [];
+    
+    const emailPromises = messages.map(async (msg) => {
+        if (!msg.id) return null;
+        
+        const messageResponse = await gmail.users.messages.get({
+            userId: 'me',
+            id: msg.id,
+            format: 'full',
+        });
+        
+        const message = messageResponse.data;
+        const headers = message.payload?.headers || [];
+        
+        const getHeader = (name: string) => {
+            const header = headers.find(h => h.name?.toLowerCase() === name.toLowerCase());
+            return header?.value || '';
+        };
+        
+        let body = '';
+        const snippet = message.snippet || '';
+        
+        if (message.payload) {
+            body = extractEmailBody(message.payload);
+        }
+        
+        return {
+            id: message.id || '',
+            date: getHeader('Date'),
+            from: getHeader('From'),
+            subject: getHeader('Subject'),
+            body: body || snippet,
+            snippet: snippet,
+            link: `https://mail.google.com/mail/u/0/#inbox/${message.id}`,
+            threadId: message.threadId || '',
+        };
+    });
+    
+    return (await Promise.all(emailPromises)).filter(e => e !== null) as EmailData[];
+}
+
+// Find spreadsheet by name
+async function findSpreadsheetByName(spreadsheetName: string): Promise<{ id: string; name: string } | null> {
+    const drive = await getDriveClient();
+    const searchResponse = await drive.files.list({
+        q: `mimeType='application/vnd.google-apps.spreadsheet' and name contains '${spreadsheetName}' and trashed=false`,
+        pageSize: 10,
+        fields: 'files(id, name)',
+    });
+    
+    const files = searchResponse.data.files || [];
+    if (files.length === 0 || !files[0]) {
+        return null;
+    }
+    
+    return {
+        id: files[0].id || '',
+        name: files[0].name || spreadsheetName,
+    };
+}
+
+// Write data to Google Sheet (returns success)
+async function writeToSheetInternal(spreadsheetId: string, range: string, values: any[][]): Promise<void> {
+    const sheets = await getSheetsClient();
+    await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range,
+        valueInputOption: 'RAW',
+        requestBody: { values },
+    });
+}
+
+// Get next available row in a sheet
+async function getNextRowInSheet(spreadsheetId: string, sheetName: string): Promise<number> {
+    try {
+        const sheets = await getSheetsClient();
+        const currentData = await sheets.spreadsheets.values.get({
+            spreadsheetId,
+            range: `${sheetName}!A:A`,
+        });
+        return (currentData.data.values?.length || 1) + 1;
+    } catch (e) {
+        // Tab might not exist, start at row 2 (after header)
+        return 2;
+    }
+}
+
+// Add label to email (creates label if needed)
+async function addLabelToEmailInternal(messageId: string, labelName: string): Promise<void> {
+    const gmail = await getGmailClient();
+    
+    // Get or create the label
+    let labelId: string;
+    const labelsResponse = await gmail.users.labels.list({ userId: 'me' });
+    const existingLabel = labelsResponse.data.labels?.find(l => l.name === labelName);
+    
+    if (existingLabel && existingLabel.id) {
+        labelId = existingLabel.id;
+    } else {
+        const createResponse = await gmail.users.labels.create({
+            userId: 'me',
+            requestBody: {
+                name: labelName,
+                labelListVisibility: 'labelShow',
+                messageListVisibility: 'show',
+            },
+        });
+        labelId = createResponse.data.id || '';
+    }
+    
+    // Add the label to the message
+    await gmail.users.messages.modify({
+        userId: 'me',
+        id: messageId,
+        requestBody: {
+            addLabelIds: [labelId],
+        },
+    });
+}
+
+// Open spreadsheet in browser
+async function openSpreadsheetInternal(spreadsheetId: string): Promise<void> {
+    const execAsync = promisify(exec);
+    const spreadsheetUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}#gid=0`;
+    await execAsync(`open "${spreadsheetUrl}"`);
+}
+
+// Email classification helper functions
+function classifyEmail(subject: string, body: string, from: string): 'application' | 'interview' | 'rejection' | 'unknown' {
+    const subjectLower = subject.toLowerCase();
+    const bodyLower = body.toLowerCase();
+    const combined = `${subjectLower} ${bodyLower}`;
+    
+    const rejectionKeywords = [
+        'unfortunately', 'not moving forward', 'not selected', 'we regret',
+        'decided to move forward with other candidates', 'other qualified candidates',
+        'not a fit', 'not proceed', 'decline', 'regret to inform', 'not chosen',
+        'we have chosen another candidate', 'position has been filled',
+        'thank you for your interest', 'not selected for this role',
+        'difficult decision', 'many qualified applicants'
+    ];
+    
+    const interviewKeywords = [
+        'interview', 'schedule a call', 'next steps', 'would like to chat',
+        'phone screen', 'video call', 'zoom', 'meet', 'discuss your application',
+        'next round', 'interview process', 'availability for', 'time to connect'
+    ];
+    
+    const applicationKeywords = [
+        'thank you for your application', 'application received', 'you applied',
+        'application confirmation', 'we received your application',
+        'thank you for applying', 'application submitted', 'received your resume'
+    ];
+    
+    if (rejectionKeywords.some(keyword => combined.includes(keyword))) {
+        return 'rejection';
+    }
+    
+    if (interviewKeywords.some(keyword => combined.includes(keyword))) {
+        return 'interview';
+    }
+    
+    if (applicationKeywords.some(keyword => combined.includes(keyword))) {
+        return 'application';
+    }
+    
+    return 'unknown';
+}
+
+function extractCompanyName(from: string, subject: string): string {
+    const emailMatch = from.match(/@([^.]+)\./);
+    if (emailMatch && emailMatch[1]) {
+        const domain = emailMatch[1];
+        return domain.charAt(0).toUpperCase() + domain.slice(1).replace(/[-_]/g, ' ');
+    }
+    
+    const nameMatch = from.match(/^([^<]+)</);
+    if (nameMatch && nameMatch[1]) {
+        return nameMatch[1].trim();
+    }
+    
+    return from.split('@')[0] || 'Unknown Company';
+}
+
+function extractPosition(subject: string, body: string): string {
+    const combined = `${subject} ${body}`;
+    
+    const positionPatterns = [
+        /position[:\s]+([^.\n,]+)/i,
+        /role[:\s]+([^.\n,]+)/i,
+        /([A-Z][a-z]+ (Engineer|Developer|Manager|Analyst|Designer|Architect))/,
+        /(Software|Senior|Junior|Lead)\s+([A-Z][a-z]+)/i
+    ];
+    
+    for (const pattern of positionPatterns) {
+        const match = combined.match(pattern);
+        if (match && match[1]) {
+            return match[1].trim();
+        }
+    }
+    
+    return 'Unknown Position';
+}
+
+function formatDateForSheet(dateString: string): string {
+    try {
+        const date = new Date(dateString);
+        if (!isNaN(date.getTime())) {
+            return date.toLocaleDateString('en-US', { 
+                year: 'numeric', 
+                month: 'short', 
+                day: 'numeric' 
+            });
+        }
+    } catch (e) {
+        // Ignore parsing errors
+    }
+    return dateString || new Date().toLocaleDateString();
+}
+
 // 1. Create the server instance
 const server = new Server(
     { name: "my-first-server", version: "1.0.0" },
@@ -656,6 +954,48 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     required: ["spreadsheetId", "range"],
                 },
             },
+            {
+                name: "process_job_emails_to_tracker",
+                description: "Automatically processes job-related emails from a specified time frame and updates the job tracker spreadsheet. Opens the tracker, finds job-related emails (applications, interviews, rejections), and adds them to the appropriate tabs. For rejections, also adds a label to the email.",
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        timeFrameHours: {
+                            type: "number",
+                            description: "Number of hours to look back for emails (e.g., 10, 36, 48)"
+                        },
+                        spreadsheetId: {
+                            type: "string",
+                            description: "Optional: The Google Sheets spreadsheet ID. If not provided, will search for 'dima job tracker' spreadsheet."
+                        },
+                        spreadsheetName: {
+                            type: "string",
+                            description: "Optional: Name of the spreadsheet to find (default: 'dima job tracker'). Only used if spreadsheetId is not provided."
+                        },
+                        jobsTabName: {
+                            type: "string",
+                            description: "Name of the jobs tab to open/view (default: 'jobs')"
+                        },
+                        applicationsTabName: {
+                            type: "string",
+                            description: "Name of the tab for job applications (default: 'Job Applications')"
+                        },
+                        interviewsTabName: {
+                            type: "string",
+                            description: "Name of the tab for interviews (default: 'Job Interviews')"
+                        },
+                        rejectionsTabName: {
+                            type: "string",
+                            description: "Name of the tab for rejections (default: 'Job Rejections')"
+                        },
+                        rejectionLabelName: {
+                            type: "string",
+                            description: "Label name to add to rejection emails (default: 'Job Rejections')"
+                        }
+                    },
+                    required: ["timeFrameHours"]
+                }
+            },
         ],
     };
 });
@@ -697,14 +1037,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const values = request.params.arguments?.values as any[][];
 
         try {
-            const sheets = await getSheetsClient();
-            await sheets.spreadsheets.values.update({
-                spreadsheetId,
-                range,
-                valueInputOption: 'RAW',
-                requestBody: { values },
-            });
-
+            await writeToSheetInternal(spreadsheetId, range, values);
             return {
                 content: [{
                     type: "text",
@@ -980,23 +1313,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const maxResults = (request.params.arguments?.maxResults as number) || 50;
         
         try {
-            // Calculate date for query (N days ago)
-            const date = new Date();
-            date.setDate(date.getDate() - days);
-            const dateStr = `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+            const emails = await readEmailsInternal(undefined, days, maxResults);
             
-            const gmail = await getGmailClient();
-            
-            // List messages
-            const listResponse = await gmail.users.messages.list({
-                userId: 'me',
-                q: `after:${dateStr}`,
-                maxResults: maxResults,
-            });
-            
-            const messages = listResponse.data.messages || [];
-            
-            if (messages.length === 0) {
+            if (emails.length === 0) {
                 return {
                     content: [{ 
                         type: "text", 
@@ -1005,92 +1324,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 };
             }
             
-            // Get full details for each message
-            const emailPromises = messages.map(async (msg) => {
-                if (!msg.id) return null;
-                
-                const messageResponse = await gmail.users.messages.get({
-                    userId: 'me',
-                    id: msg.id,
-                    format: 'full',
-                });
-                
-                const message = messageResponse.data;
-                const headers = message.payload?.headers || [];
-                
-                const getHeader = (name: string) => {
-                    const header = headers.find(h => h.name?.toLowerCase() === name.toLowerCase());
-                    return header?.value || '';
-                };
-                
-                // Extract email body (prefer text/plain over text/html)
-                let body = '';
-                let snippet = message.snippet || '';
-                
-                const extractBody = (part: any, preferText: boolean = true): string => {
-                    const mimeType = part.mimeType || '';
-                    
-                    // If this is a text part, extract it
-                    if (part.body?.data && (mimeType === 'text/plain' || mimeType === 'text/html')) {
-                        const decoded = Buffer.from(part.body.data, 'base64').toString('utf-8');
-                        // Prefer plain text, but use HTML if that's all we have
-                        if (mimeType === 'text/plain' || (!preferText && mimeType === 'text/html')) {
-                            return decoded;
-                        }
-                    }
-                    
-                    // Recursively check parts
-                    if (part.parts) {
-                        // First try to find text/plain
-                        let textBody = '';
-                        let htmlBody = '';
-                        
-                        for (const p of part.parts) {
-                            const extracted = extractBody(p, preferText);
-                            if (p.mimeType === 'text/plain') {
-                                textBody = extracted;
-                            } else if (p.mimeType === 'text/html') {
-                                htmlBody = extracted;
-                            }
-                        }
-                        
-                        return textBody || htmlBody || part.parts.map((p: any) => extractBody(p, preferText)).join('\n');
-                    }
-                    
-                    return '';
-                };
-                
-                if (message.payload) {
-                    body = extractBody(message.payload);
-                    // If we got HTML, try to extract plain text (simple approach)
-                    if (body && message.payload.mimeType === 'text/html') {
-                        // For now, just use the HTML - Claude can handle it
-                        // In the future, could add HTML stripping
-                    }
-                }
-                
-                const dateHeader = getHeader('Date');
-                const fromHeader = getHeader('From');
-                const subjectHeader = getHeader('Subject');
-                const messageId = message.id || '';
-                
-                return {
-                    id: messageId,
-                    date: dateHeader,
-                    from: fromHeader,
-                    subject: subjectHeader,
-                    body: body || snippet,
-                    snippet: snippet,
-                    link: `https://mail.google.com/mail/u/0/#inbox/${messageId}`,
-                    threadId: message.threadId || '',
-                };
-            });
-            
-            const emails = (await Promise.all(emailPromises)).filter(e => e !== null);
-            
-            // Format emails for display with full body for AI analysis
+            // Format emails for display
             const emailList = emails.map((email, index) => {
-                if (!email) return '';
                 const bodyPreview = email.body.length > 500 
                     ? email.body.substring(0, 500) + '...' 
                     : email.body;
@@ -1108,9 +1343,7 @@ ${bodyPreview}
 ---`;
             }).join('\n\n');
             
-            // Also create a summary
             const summary = emails.map((email, index) => {
-                if (!email) return '';
                 return `${index + 1}. ${email.subject} - From: ${email.from} - Date: ${email.date}`;
             }).join('\n');
             
@@ -1250,37 +1483,7 @@ ${bodyPreview}
         }
         
         try {
-            const gmail = await getGmailClient();
-            
-            // First, get or create the label
-            let labelId: string;
-            const labelsResponse = await gmail.users.labels.list({ userId: 'me' });
-            const existingLabel = labelsResponse.data.labels?.find(l => l.name === labelName);
-            
-            if (existingLabel && existingLabel.id) {
-                labelId = existingLabel.id;
-            } else {
-                // Create the label if it doesn't exist
-                const createResponse = await gmail.users.labels.create({
-                    userId: 'me',
-                    requestBody: {
-                        name: labelName,
-                        labelListVisibility: 'labelShow',
-                        messageListVisibility: 'show',
-                    },
-                });
-                labelId = createResponse.data.id || '';
-            }
-            
-            // Add the label to the message
-            await gmail.users.messages.modify({
-                userId: 'me',
-                id: messageId,
-                requestBody: {
-                    addLabelIds: [labelId],
-                },
-            });
-            
+            await addLabelToEmailInternal(messageId, labelName);
             return {
                 content: [{ 
                     type: "text", 
@@ -1533,6 +1736,194 @@ ${bodyPreview}
                 : '';
             
             throw new Error(`Failed to update label: ${errorMessage}${errorDetails ? `\nDetails: ${errorDetails}` : ''}`);
+        }
+    }
+
+    if (request.params.name === "process_job_emails_to_tracker") {
+        const timeFrameHours = request.params.arguments?.timeFrameHours as number;
+        let spreadsheetId = request.params.arguments?.spreadsheetId as string | undefined;
+        const spreadsheetName = (request.params.arguments?.spreadsheetName as string) || 'dima job tracker';
+        const jobsTabName = (request.params.arguments?.jobsTabName as string) || 'jobs';
+        const applicationsTabName = (request.params.arguments?.applicationsTabName as string) || 'Job Applications';
+        const interviewsTabName = (request.params.arguments?.interviewsTabName as string) || 'Job Interviews';
+        const rejectionsTabName = (request.params.arguments?.rejectionsTabName as string) || 'Job Rejections';
+        const rejectionLabelName = (request.params.arguments?.rejectionLabelName as string) || 'Job Rejections';
+        
+        if (!timeFrameHours || timeFrameHours <= 0) {
+            throw new Error("timeFrameHours must be a positive number");
+        }
+        
+        const results: string[] = [];
+        results.push(`🚀 Processing job emails from the last ${timeFrameHours} hours...\n`);
+        
+        try {
+            // Step 1: Find or use the spreadsheet
+            if (!spreadsheetId) {
+                results.push(`📋 Searching for spreadsheet: "${spreadsheetName}"...`);
+                const spreadsheet = await findSpreadsheetByName(spreadsheetName);
+                
+                if (!spreadsheet) {
+                    throw new Error(`Spreadsheet "${spreadsheetName}" not found. Please provide spreadsheetId or check the name.`);
+                }
+                
+                spreadsheetId = spreadsheet.id;
+                results.push(`✅ Found spreadsheet: "${spreadsheet.name}" (ID: ${spreadsheetId})\n`);
+            } else {
+                results.push(`📋 Using provided spreadsheet ID: ${spreadsheetId}\n`);
+            }
+            
+            // Step 2: Read emails from specified timeframe using our reusable function
+            results.push(`📧 Fetching emails from the last ${timeFrameHours} hours...`);
+            
+            // Search for job-related emails
+            const jobSearchTerms = [
+                'application', 'interview', 'position', 'role', 'job', 'opportunity',
+                'recruiter', 'hiring', 'candidate', 'resume', 'thank you for'
+            ].join(' OR ');
+            
+            const emails = await readEmailsInternal(timeFrameHours, undefined, 100, `(${jobSearchTerms})`);
+            results.push(`   Found ${emails.length} potential job-related emails\n`);
+            
+            if (emails.length === 0) {
+                return {
+                    content: [{
+                        type: "text",
+                        text: results.join('\n') + '\n\n✅ No job-related emails found in the specified timeframe.'
+                    }],
+                };
+            }
+            
+            // Step 3: Classify emails
+            results.push(`🔍 Classifying emails...\n`);
+            const classifiedEmails = {
+                applications: [] as Array<EmailData & { company: string; position: string }>,
+                interviews: [] as Array<EmailData & { company: string; position: string }>,
+                rejections: [] as Array<EmailData & { company: string; position: string }>,
+            };
+            
+            for (const email of emails) {
+                const classification = classifyEmail(email.subject, email.body, email.from);
+                
+                if (classification !== 'unknown') {
+                    const enriched = {
+                        ...email,
+                        company: extractCompanyName(email.from, email.subject),
+                        position: extractPosition(email.subject, email.body),
+                    };
+                    
+                    if (classification === 'application') {
+                        classifiedEmails.applications.push(enriched);
+                    } else if (classification === 'interview') {
+                        classifiedEmails.interviews.push(enriched);
+                    } else if (classification === 'rejection') {
+                        classifiedEmails.rejections.push(enriched);
+                    }
+                }
+            }
+            
+            results.push(`   📝 Applications: ${classifiedEmails.applications.length}`);
+            results.push(`   💬 Interviews: ${classifiedEmails.interviews.length}`);
+            results.push(`   ❌ Rejections: ${classifiedEmails.rejections.length}\n`);
+            
+            // Step 4: Write to appropriate tabs using our reusable functions
+            let totalAdded = 0;
+            
+            // Write applications
+            if (classifiedEmails.applications.length > 0) {
+                results.push(`📝 Writing ${classifiedEmails.applications.length} application(s) to "${applicationsTabName}" tab...`);
+                
+                const nextRow = await getNextRowInSheet(spreadsheetId, applicationsTabName);
+                const applicationRows = classifiedEmails.applications.map(email => [
+                    formatDateForSheet(email.date),
+                    email.company,
+                    email.position,
+                    email.subject,
+                    email.from,
+                    email.link,
+                ]);
+                
+                await writeToSheetInternal(spreadsheetId, `${applicationsTabName}!A${nextRow}`, applicationRows);
+                
+                totalAdded += classifiedEmails.applications.length;
+                results.push(`   ✅ Added ${classifiedEmails.applications.length} row(s)\n`);
+            }
+            
+            // Write interviews
+            if (classifiedEmails.interviews.length > 0) {
+                results.push(`💬 Writing ${classifiedEmails.interviews.length} interview(s) to "${interviewsTabName}" tab...`);
+                
+                const nextRow = await getNextRowInSheet(spreadsheetId, interviewsTabName);
+                const interviewRows = classifiedEmails.interviews.map(email => [
+                    formatDateForSheet(email.date),
+                    email.company,
+                    email.position,
+                    email.subject,
+                    email.from,
+                    email.link,
+                ]);
+                
+                await writeToSheetInternal(spreadsheetId, `${interviewsTabName}!A${nextRow}`, interviewRows);
+                
+                totalAdded += classifiedEmails.interviews.length;
+                results.push(`   ✅ Added ${classifiedEmails.interviews.length} row(s)\n`);
+            }
+            
+            // Write rejections and add labels
+            if (classifiedEmails.rejections.length > 0) {
+                results.push(`❌ Processing ${classifiedEmails.rejections.length} rejection(s)...`);
+                
+                const nextRow = await getNextRowInSheet(spreadsheetId, rejectionsTabName);
+                const rejectionRows = classifiedEmails.rejections.map(email => [
+                    formatDateForSheet(email.date),
+                    email.company,
+                    email.position,
+                    email.subject,
+                    email.from,
+                    email.link,
+                ]);
+                
+                await writeToSheetInternal(spreadsheetId, `${rejectionsTabName}!A${nextRow}`, rejectionRows);
+                
+                totalAdded += classifiedEmails.rejections.length;
+                results.push(`   ✅ Added ${classifiedEmails.rejections.length} row(s) to spreadsheet`);
+                
+                // Add labels using our reusable function
+                results.push(`   🏷️  Adding "${rejectionLabelName}" label to rejection emails...`);
+                let labelsAdded = 0;
+                
+                for (const email of classifiedEmails.rejections) {
+                    try {
+                        await addLabelToEmailInternal(email.id, rejectionLabelName);
+                        labelsAdded++;
+                    } catch (error) {
+                        console.error(`Failed to add label to ${email.id}:`, error);
+                    }
+                }
+                results.push(`   ✅ Added label to ${labelsAdded} email(s)\n`);
+            }
+            
+            // Step 5: Open the spreadsheet using our reusable function
+            results.push(`🌐 Opening spreadsheet in browser...`);
+            await openSpreadsheetInternal(spreadsheetId);
+            
+            // Summary
+            results.push(`\n✅ Processing complete!`);
+            results.push(`   📊 Total emails processed: ${emails.length}`);
+            results.push(`   📝 Applications added: ${classifiedEmails.applications.length}`);
+            results.push(`   💬 Interviews added: ${classifiedEmails.interviews.length}`);
+            results.push(`   ❌ Rejections added: ${classifiedEmails.rejections.length}`);
+            results.push(`   📋 Total rows added: ${totalAdded}`);
+            
+            return {
+                content: [{
+                    type: "text",
+                    text: results.join('\n')
+                }],
+            };
+            
+        } catch (error) {
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            throw new Error(`Failed to process job emails: ${errorMessage}`);
         }
     }
 
